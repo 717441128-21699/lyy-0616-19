@@ -41,7 +41,7 @@ class CacheNode:
             local_node_id=self.node_id,
             hash_ring=self._hash_ring,
             cache_store=self._cache_store,
-            send_tcp=self._send_tcp_sync,
+            send_tcp=self._send_tcp,
             on_migration_complete=self._on_migration_complete
         )
         self._gossip = GossipProtocol(
@@ -159,29 +159,56 @@ class CacheNode:
             except Exception as e:
                 print(f'[Node {self.node_id}] Error sending UDP: {e}')
     
-    def _send_tcp_sync(self, host: str, port: int, msg_type: MessageType, payload: dict) -> Optional[dict]:
+    async def _send_tcp(self, host: str, port: int, msg_type: MessageType, payload: dict) -> Optional[dict]:
         try:
-            with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
-                s.settimeout(5.0)
-                s.connect((host, port))
-                
-                request = Protocol.encode(msg_type, payload)
-                s.sendall(request)
-                
-                response = b''
-                while True:
-                    chunk = s.recv(TCP_BUFFER_SIZE)
+            reader, writer = await asyncio.wait_for(
+                asyncio.open_connection(host, port),
+                timeout=3.0
+            )
+            
+            request = Protocol.encode(msg_type, payload)
+            writer.write(request)
+            await asyncio.wait_for(writer.drain(), timeout=2.0)
+            
+            response = b''
+            while True:
+                try:
+                    chunk = await asyncio.wait_for(reader.read(TCP_BUFFER_SIZE), timeout=2.0)
                     if not chunk:
                         break
                     response += chunk
-                
-                if response:
-                    resp_type, resp_payload, _ = Protocol.decode(response)
-                    return resp_payload
-                
-                return None
+                except asyncio.TimeoutError:
+                    break
+            
+            writer.close()
+            try:
+                await writer.wait_closed()
+            except Exception:
+                pass
+            
+            if response:
+                resp_type, resp_payload, _ = Protocol.decode(response)
+                return resp_payload
+            
+            return None
         except Exception as e:
-            print(f'[Node {self.node_id}] TCP sync error: {e}')
+            return None
+    
+    def _send_tcp_sync(self, host: str, port: int, msg_type: MessageType, payload: dict) -> Optional[dict]:
+        try:
+            loop = asyncio.get_event_loop()
+            if loop.is_running():
+                future = asyncio.run_coroutine_threadsafe(
+                    self._send_tcp(host, port, msg_type, payload),
+                    loop
+                )
+                try:
+                    return future.result(timeout=5.0)
+                except Exception:
+                    return None
+            else:
+                return asyncio.run(self._send_tcp(host, port, msg_type, payload))
+        except Exception as e:
             return None
     
     async def _handle_tcp_connection(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter):
@@ -269,7 +296,7 @@ class CacheNode:
         
         forward_to = self._should_forward(key)
         if forward_to:
-            response = self._send_tcp_sync(
+            response = await self._send_tcp(
                 forward_to.host,
                 forward_to.tcp_port,
                 MessageType.CACHE_GET,
@@ -330,14 +357,18 @@ class CacheNode:
         if not key or value is None:
             return {'success': False, 'error': 'Missing key or value'}
         
+        forward_success = False
+        
         forward_to = self._should_forward(key)
         if forward_to:
-            self._send_tcp_sync(
+            response = await self._send_tcp(
                 forward_to.host,
                 forward_to.tcp_port,
                 MessageType.CACHE_SET,
                 {'key': key, 'value': value, 'ttl': ttl}
             )
+            if response and response.get('success'):
+                forward_success = True
         
         is_migrating, role, migration_id = self._migration_manager.is_key_in_migration(key)
         
@@ -346,22 +377,26 @@ class CacheNode:
             if route_to and route_to != self.node_id:
                 member = self._gossip.get_member(route_to)
                 if member and member.status == NodeStatus.ALIVE:
-                    self._send_tcp_sync(
+                    response = await self._send_tcp(
                         member.host,
                         member.tcp_port,
                         MessageType.CACHE_SET,
                         {'key': key, 'value': value, 'ttl': ttl}
                     )
+                    if response and response.get('success'):
+                        forward_success = True
         
         correct_node = self._get_correct_node_for_key(key)
         if correct_node and correct_node.node_id != self.node_id and correct_node.status == NodeStatus.ALIVE:
             if not is_migrating:
-                self._send_tcp_sync(
+                response = await self._send_tcp(
                     correct_node.host,
                     correct_node.tcp_port,
                     MessageType.CACHE_SET,
                     {'key': key, 'value': value, 'ttl': ttl}
                 )
+                if response and response.get('success'):
+                    forward_success = True
         
         self._cache_store.set(key, value, ttl)
         
@@ -370,7 +405,7 @@ class CacheNode:
             'key': key,
             'node_id': self.node_id,
             'in_migration': is_migrating,
-            'forwarded': forward_to is not None
+            'forwarded': forward_to is not None or forward_success
         }
     
     async def _handle_cache_delete(self, payload: dict) -> dict:
@@ -378,14 +413,18 @@ class CacheNode:
         if not key:
             return {'success': False, 'error': 'Missing key'}
         
+        final_deleted = False
+        
         forward_to = self._should_forward(key)
         if forward_to:
-            self._send_tcp_sync(
+            response = await self._send_tcp(
                 forward_to.host,
                 forward_to.tcp_port,
                 MessageType.CACHE_DELETE,
                 {'key': key}
             )
+            if response and response.get('success'):
+                final_deleted = final_deleted or response.get('deleted', False)
         
         is_migrating, role, migration_id = self._migration_manager.is_key_in_migration(key)
         
@@ -394,28 +433,33 @@ class CacheNode:
             if route_to and route_to != self.node_id:
                 member = self._gossip.get_member(route_to)
                 if member and member.status == NodeStatus.ALIVE:
-                    self._send_tcp_sync(
+                    response = await self._send_tcp(
                         member.host,
                         member.tcp_port,
                         MessageType.CACHE_DELETE,
                         {'key': key}
                     )
+                    if response and response.get('success'):
+                        final_deleted = final_deleted or response.get('deleted', False)
         
         correct_node = self._get_correct_node_for_key(key)
         if correct_node and correct_node.node_id != self.node_id and correct_node.status == NodeStatus.ALIVE:
             if not is_migrating:
-                self._send_tcp_sync(
+                response = await self._send_tcp(
                     correct_node.host,
                     correct_node.tcp_port,
                     MessageType.CACHE_DELETE,
                     {'key': key}
                 )
+                if response and response.get('success'):
+                    final_deleted = final_deleted or response.get('deleted', False)
         
-        deleted = self._cache_store.delete(key)
+        local_deleted = self._cache_store.delete(key)
+        final_deleted = final_deleted or local_deleted
         
         return {
             'success': True,
-            'deleted': deleted,
+            'deleted': final_deleted,
             'key': key,
             'node_id': self.node_id,
             'in_migration': is_migrating,

@@ -1,7 +1,7 @@
 import asyncio
 import time
 import uuid
-from typing import Dict, List, Optional, Tuple, Set, Callable
+from typing import Dict, List, Optional, Tuple, Set, Callable, Coroutine, Any
 from dataclasses import dataclass, field
 from enum import Enum
 
@@ -53,7 +53,7 @@ class MigrationManager:
         local_node_id: str,
         hash_ring: HashRing,
         cache_store: CacheStore,
-        send_tcp: Callable[[str, int, MessageType, dict], Optional[dict]],
+        send_tcp: Callable[[str, int, MessageType, dict], Coroutine[Any, Any, Optional[dict]]],
         on_migration_complete: Optional[Callable[[str], None]] = None
     ):
         self.local_node_id = local_node_id
@@ -277,8 +277,7 @@ class MigrationManager:
                 'keys_total': len(keys)
             }
             
-            response = await asyncio.to_thread(
-                self._send_tcp,
+            response = await self._send_tcp(
                 target_host,
                 target_tcp_port,
                 MessageType.MIGRATION_PREPARE,
@@ -321,8 +320,7 @@ class MigrationManager:
                 'migration_id': migration_id
             }
             
-            response = await asyncio.to_thread(
-                self._send_tcp,
+            response = await self._send_tcp(
                 target_host,
                 target_tcp_port,
                 MessageType.MIGRATION_COMMIT,
@@ -356,8 +354,7 @@ class MigrationManager:
             
             abort_payload = {'migration_id': migration_id}
             try:
-                await asyncio.to_thread(
-                    self._send_tcp,
+                await self._send_tcp(
                     target_host,
                     target_tcp_port,
                     MessageType.MIGRATION_ABORT,
@@ -380,8 +377,7 @@ class MigrationManager:
             'entries': entries
         }
         
-        response = await asyncio.to_thread(
-            self._send_tcp,
+        response = await self._send_tcp(
             target_host,
             target_tcp_port,
             MessageType.MIGRATION_DATA,
@@ -419,8 +415,7 @@ class MigrationManager:
         }
         
         try:
-            response = await asyncio.to_thread(
-                self._send_tcp,
+            response = await self._send_tcp(
                 source_host,
                 source_tcp_port,
                 MessageType.MIGRATION_PREPARE,
