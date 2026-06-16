@@ -123,8 +123,14 @@ class CacheStore:
         count = 0
         with self._lock:
             for entry in entries:
-                self._data[entry.key] = entry
-                count += 1
+                existing = self._data.get(entry.key)
+                if existing:
+                    if entry.version >= existing.version:
+                        self._data[entry.key] = entry
+                        count += 1
+                else:
+                    self._data[entry.key] = entry
+                    count += 1
         return count
     
     def batch_delete(self, keys: List[str]) -> int:

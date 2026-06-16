@@ -79,14 +79,44 @@ class CacheNode:
         print(f'[Node {self.node_id}] Started successfully')
     
     async def stop(self):
-        print(f'[Node {self.node_id}] Stopping cache node')
+        print(f'[Node {self.node_id}] Gracefully stopping cache node')
+        
+        if not self._running:
+            print(f'[Node {self.node_id}] Already stopped')
+            return
+        
+        alive_members = self._gossip.get_alive_members()
+        if len(alive_members) > 1:
+            print(f'[Node {self.node_id}] Preparing data migration before leaving...')
+            
+            remaining_members = {
+                nid: {
+                    'host': m.host,
+                    'tcp_port': m.tcp_port,
+                    'udp_port': m.udp_port
+                }
+                for nid, m in alive_members.items()
+                if nid != self.node_id
+            }
+            
+            migration_tasks = await self._migration_manager.handle_local_node_leaving(
+                remaining_members
+            )
+            
+            if migration_tasks:
+                print(f'[Node {self.node_id}] Started {len(migration_tasks)} migration tasks, waiting...')
+                migration_done = await self._migration_manager.wait_for_all_migrations(timeout=60.0)
+                if migration_done:
+                    print(f'[Node {self.node_id}] All migrations completed successfully')
+                else:
+                    print(f'[Node {self.node_id}] Warning: Some migrations timed out')
         
         self._running = False
         
+        print(f'[Node {self.node_id}] Announcing departure to cluster...')
         await self._gossip.leave_cluster()
         
         await self._migration_manager.stop()
-        
         await self._gossip.stop()
         
         if self._tcp_server:
@@ -210,10 +240,45 @@ class CacheNode:
         except Exception as e:
             print(f'[Node {self.node_id}] UDP handler error: {e}')
     
+    def _get_correct_node_for_key(self, key: str) -> Optional[MemberInfo]:
+        node_id = self._hash_ring.get_node(key)
+        if not node_id:
+            return None
+        return self._gossip.get_member(node_id)
+    
+    def _should_forward(self, key: str) -> Optional[MemberInfo]:
+        is_migrating, role, migration_id = self._migration_manager.is_key_in_migration(key)
+        
+        if is_migrating:
+            route_to = self._migration_manager.route_during_migration(key)
+            if route_to and route_to != self.node_id:
+                return self._gossip.get_member(route_to)
+            return None
+        
+        correct_node = self._get_correct_node_for_key(key)
+        if correct_node and correct_node.node_id != self.node_id:
+            if correct_node.status == NodeStatus.ALIVE:
+                return correct_node
+        
+        return None
+    
     async def _handle_cache_get(self, payload: dict) -> dict:
         key = payload.get('key')
         if not key:
             return {'success': False, 'error': 'Missing key'}
+        
+        forward_to = self._should_forward(key)
+        if forward_to:
+            response = self._send_tcp_sync(
+                forward_to.host,
+                forward_to.tcp_port,
+                MessageType.CACHE_GET,
+                {'key': key}
+            )
+            if response:
+                response['forwarded'] = True
+                response['forwarded_from'] = self.node_id
+                return response
         
         is_migrating, role, migration_id = self._migration_manager.is_key_in_migration(key)
         
@@ -265,6 +330,15 @@ class CacheNode:
         if not key or value is None:
             return {'success': False, 'error': 'Missing key or value'}
         
+        forward_to = self._should_forward(key)
+        if forward_to:
+            self._send_tcp_sync(
+                forward_to.host,
+                forward_to.tcp_port,
+                MessageType.CACHE_SET,
+                {'key': key, 'value': value, 'ttl': ttl}
+            )
+        
         is_migrating, role, migration_id = self._migration_manager.is_key_in_migration(key)
         
         if is_migrating and role == 'source':
@@ -279,19 +353,39 @@ class CacheNode:
                         {'key': key, 'value': value, 'ttl': ttl}
                     )
         
+        correct_node = self._get_correct_node_for_key(key)
+        if correct_node and correct_node.node_id != self.node_id and correct_node.status == NodeStatus.ALIVE:
+            if not is_migrating:
+                self._send_tcp_sync(
+                    correct_node.host,
+                    correct_node.tcp_port,
+                    MessageType.CACHE_SET,
+                    {'key': key, 'value': value, 'ttl': ttl}
+                )
+        
         self._cache_store.set(key, value, ttl)
         
         return {
             'success': True,
             'key': key,
             'node_id': self.node_id,
-            'in_migration': is_migrating
+            'in_migration': is_migrating,
+            'forwarded': forward_to is not None
         }
     
     async def _handle_cache_delete(self, payload: dict) -> dict:
         key = payload.get('key')
         if not key:
             return {'success': False, 'error': 'Missing key'}
+        
+        forward_to = self._should_forward(key)
+        if forward_to:
+            self._send_tcp_sync(
+                forward_to.host,
+                forward_to.tcp_port,
+                MessageType.CACHE_DELETE,
+                {'key': key}
+            )
         
         is_migrating, role, migration_id = self._migration_manager.is_key_in_migration(key)
         
@@ -307,6 +401,16 @@ class CacheNode:
                         {'key': key}
                     )
         
+        correct_node = self._get_correct_node_for_key(key)
+        if correct_node and correct_node.node_id != self.node_id and correct_node.status == NodeStatus.ALIVE:
+            if not is_migrating:
+                self._send_tcp_sync(
+                    correct_node.host,
+                    correct_node.tcp_port,
+                    MessageType.CACHE_DELETE,
+                    {'key': key}
+                )
+        
         deleted = self._cache_store.delete(key)
         
         return {
@@ -314,7 +418,8 @@ class CacheNode:
             'deleted': deleted,
             'key': key,
             'node_id': self.node_id,
-            'in_migration': is_migrating
+            'in_migration': is_migrating,
+            'forwarded': forward_to is not None
         }
     
     def _handle_cluster_members(self) -> dict:

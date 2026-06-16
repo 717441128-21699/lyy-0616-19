@@ -69,6 +69,77 @@ class MigrationManager:
         self._migration_tasks: List[asyncio.Task] = []
         self._lock = asyncio.Lock()
     
+    async def handle_local_node_leaving(self, remaining_members: Dict[str, dict]) -> List[MigrationTask]:
+        print(f'[Migration] Local node {self.local_node_id} leaving, pushing data to successors')
+        
+        async with self._lock:
+            my_ranges = self._hash_ring.get_key_range_for_node(self.local_node_id)
+            
+            if not my_ranges:
+                print(f'[Migration] No key ranges owned by local node')
+                return []
+            
+            temp_ring = HashRing(virtual_nodes=self._hash_ring.virtual_nodes)
+            for member_id in remaining_members:
+                if member_id != self.local_node_id:
+                    temp_ring.add_node(member_id)
+            
+            tasks = []
+            
+            for member_id, member_info in remaining_members.items():
+                if member_id == self.local_node_id:
+                    continue
+                
+                successor_ranges = temp_ring.get_key_range_for_node(member_id)
+                
+                ranges_to_transfer = []
+                for my_range in my_ranges:
+                    for succ_range in successor_ranges:
+                        overlap = self._single_range_overlap(my_range, succ_range)
+                        if overlap:
+                            ranges_to_transfer.append(overlap)
+                
+                if ranges_to_transfer:
+                    keys_to_transfer = self._cache_store.get_keys_in_range(
+                        ranges_to_transfer,
+                        self._hash_ring
+                    )
+                    
+                    if keys_to_transfer:
+                        task = await self._start_outgoing_migration(
+                            source_node_id=self.local_node_id,
+                            target_node_id=member_id,
+                            target_host=member_info['host'],
+                            target_tcp_port=member_info['tcp_port'],
+                            key_ranges=ranges_to_transfer,
+                            keys=list(keys_to_transfer.keys())
+                        )
+                        tasks.append(task)
+            
+            return tasks
+    
+    async def wait_for_all_migrations(self, timeout: float = 60.0) -> bool:
+        deadline = time.time() + timeout
+        while time.time() < deadline:
+            all_done = True
+            async with self._lock:
+                for task in list(self._outgoing_migrations.values()):
+                    if task.state.value not in ('completed', 'aborted'):
+                        all_done = False
+                        break
+                if all_done:
+                    for task in list(self._incoming_migrations.values()):
+                        if task.state.value not in ('completed', 'aborted'):
+                            all_done = False
+                            break
+            
+            if all_done:
+                return True
+            
+            await asyncio.sleep(0.5)
+        
+        return False
+    
     async def handle_node_joined(self, new_node_id: str, all_members: Dict[str, dict]) -> List[MigrationTask]:
         print(f'[Migration] Node {new_node_id} joined, preparing data migration')
         
